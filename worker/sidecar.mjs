@@ -36,6 +36,7 @@ import { claudeGatewayModels, decodeSyntheticModelId } from './agent-catalog.mjs
 import { WebChatSessionStore } from './webchat/session.mjs'
 import { DeepSeekWebTransport } from './webchat/deepseek.mjs'
 import { QwenWebTransport } from './webchat/qwen.mjs'
+import { qwenRefreshStatus } from './webchat/qwen-refresh.mjs'
 import { createWebChatProvider } from './webchat/index.mjs'
 import { createRecoveredWebChat } from './webchat/recovery.mjs'
 import { solvePOW as solvePOWFn } from './webchat/pow.mjs'
@@ -4844,6 +4845,7 @@ export function createSidecar({ getConfig, getSecret, setSecret = null, fetchImp
               secretKey: key.secretKey,
               enabled,
               cooldownUntil: until > timestamp ? until : undefined,
+              ...(qwenRefreshStatus(key.secretKey).needsSave ? { credentialsNeedSaving: true } : {}),
               state: !enabled ? 'disabled' : until > timestamp ? 'cooling' : limited ? 'limited' : 'ready',
               ...usage
             }

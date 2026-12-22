@@ -3967,7 +3967,8 @@ function KeyBadges({ usage, quota }: { usage?: ProviderKeyUsage; quota?: KeyProv
   const cooling = (usage?.cooldownUntil ?? 0) > Date.now()
   const limited = !cooling && usage?.state === 'limited'
   const quotaUnavailable = Boolean(quota) && !keyProviderItems(quota).length
-  if (!cooling && !limited && !quotaUnavailable) return null
+  const unsaved = Boolean(usage?.credentialsNeedSaving)
+  if (!cooling && !limited && !quotaUnavailable && !unsaved) return null
   return (
     <Row gap="xs" align="center" wrap>
       {cooling ? (
@@ -3983,6 +3984,11 @@ function KeyBadges({ usage, quota }: { usage?: ProviderKeyUsage; quota?: KeyProv
       {quotaUnavailable ? (
         <Text size="xs" tone="warning">
           quota unavailable
+        </Text>
+      ) : null}
+      {unsaved ? (
+        <Text size="xs" tone="warning">
+          refreshed login not saved yet
         </Text>
       ) : null}
     </Row>

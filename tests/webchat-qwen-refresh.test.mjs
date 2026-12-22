@@ -5,7 +5,7 @@ import http from 'node:http'
 import test from 'node:test'
 
 import { QwenWebTransport, normalizeCredential } from '../worker/webchat/qwen.mjs'
-import { decodeJwtExp, replaceCookieValue, _resetQwenRefreshState } from '../worker/webchat/qwen-refresh.mjs'
+import { decodeJwtExp, replaceCookieValue, qwenRefreshStatus, _resetQwenRefreshState } from '../worker/webchat/qwen-refresh.mjs'
 
 const NOW = 1_800_000_000_000
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
@@ -13,7 +13,7 @@ let jwtCounter = 0
 const jwt = (expSec) => `${b64({ alg: 'HS256' })}.${b64({ exp: expSec, n: ++jwtCounter })}.sig`
 const accessIn = (sec) => jwt(Math.floor(NOW / 1000) + sec)
 
-async function fakeQwen({ refreshOutcome = 'ok', initialRefresh = 'rt-0', validAccess = [], refreshDelayMs = 0, refreshTtl = 900 } = {}) {
+async function fakeQwen({ refreshOutcome = 'ok', initialRefresh = 'rt-0', validAccess = [], refreshDelayMs = 0, refreshTtl = 900, rejectChat = false } = {}) {
   const state = {
     refreshCalls: 0,
     chatCalls: 0,
@@ -51,7 +51,7 @@ async function fakeQwen({ refreshOutcome = 'ok', initialRefresh = 'rt-0', validA
       return
     }
     const bearer = /^Bearer (.+)$/.exec(req.headers.authorization || '')?.[1]
-    if (!state.validAccess.has(bearer)) {
+    if (rejectChat || !state.validAccess.has(bearer)) {
       res.statusCode = 401
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ success: false, data: { code: 'Unauthorized', details: 'token expired' } }))
@@ -77,7 +77,7 @@ async function fakeQwen({ refreshOutcome = 'ok', initialRefresh = 'rt-0', validA
   return state
 }
 
-function makeTransport(fake, { token, refresh = 'rt-0', cookie, credKey = 'k', logs = [], store, extra = {} } = {}) {
+function makeTransport(fake, { token, refresh = 'rt-0', cookie, credKey = 'k', logs = [], store, extra = {}, persistRetryDelaysMs = [1, 1], persistFn } = {}) {
   const creds = {
     token,
     cookie: cookie ?? `cna=abc; refresh_token=${refresh}; token=${token}`,
@@ -89,7 +89,8 @@ function makeTransport(fake, { token, refresh = 'rt-0', cookie, credKey = 'k', l
   const transport = new QwenWebTransport({
     creds, now: () => NOW, log: (m) => logs.push(m),
     credentialId: credKey,
-    persistCredentials: async (next) => { persisted.writes.push(next); persisted.value = next },
+    persistRetryDelaysMs,
+    persistCredentials: persistFn ?? (async (next) => { persisted.writes.push(next); persisted.value = next }),
   })
   return { transport, persisted, logs }
 }
@@ -211,13 +212,13 @@ test('network error during refresh: 401 with a reason, credentials unchanged', a
   assert.equal(persisted.writes.length, 0)
 })
 
-test('no refresh token: 401 names the reason without calling auth', async (t) => {
+test('no refresh token: 401 does not call auth', async (t) => {
   _resetQwenRefreshState()
   const token = accessIn(600)
   const fake = await fakeQwen()
   t.after(fake.close)
   const { transport } = makeTransport(fake, { token, cookie: 'cna=abc' })
-  await assert.rejects(() => run(transport), (e) => e.status === 401 && /refresh token/i.test(e.message))
+  await assert.rejects(() => run(transport), (e) => e.status === 401 && !/refresh/i.test(e.message))
   assert.equal(fake.refreshCalls, 0)
 })
 
@@ -254,6 +255,7 @@ test('rotation is persisted: the next refresh uses the new refresh token', async
   await run(first.transport)
   // a later request starts from what was persisted
   const second = makeTransport(fake, { token: first.persisted.value.token, cookie: first.persisted.value.cookie })
+  second.transport.now = () => NOW + 61_000
   await run(second.transport)
   assert.equal(fake.refreshCalls, 2)
   assert.match(fake.refreshCookies[1], /refresh_token=rt-1/)
@@ -301,4 +303,112 @@ test('no secret appears in logs or error messages', async (t) => {
   const text = [...ok.logs, ...bad.logs, message].join('\n')
   for (const s of secrets) assert.ok(!text.includes(s), `leaked ${s.slice(0, 8)}`)
   assert.ok(message.length > 0)
+})
+
+// Sequential requests as the sidecar makes them: every request builds a new
+// transport from whatever the vault holds.
+async function sequential(fake, first, count, { clock = () => NOW } = {}) {
+  let vault = { token: first.token, cookie: first.cookie }
+  const errors = []
+  for (let i = 0; i < count; i++) {
+    const { transport, persisted } = makeTransport(fake, { token: vault.token, cookie: vault.cookie, credKey: 'seq' })
+    transport.now = clock
+    try { await run(transport) } catch (e) { errors.push(e) }
+    if (persisted.value) vault = { token: persisted.value.token, cookie: persisted.value.cookie }
+  }
+  return errors
+}
+
+test('clock far ahead of the issuer: five requests make at most one refresh', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token], refreshTtl: 30 })
+  t.after(fake.close)
+  const errors = await sequential(fake, { token, cookie: `refresh_token=rt-0; token=${token}` }, 5)
+  assert.equal(errors.length, 0)
+  assert.ok(fake.refreshCalls <= 1, `refreshCalls=${fake.refreshCalls}`)
+})
+
+test('valid token but chat keeps returning 401: five requests make at most one refresh', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(600)
+  const fake = await fakeQwen({ rejectChat: true })
+  t.after(fake.close)
+  const errors = await sequential(fake, { token, cookie: `refresh_token=rt-0; token=${token}` }, 5)
+  assert.equal(errors.length, 5)
+  assert.ok(errors.every((e) => e.status === 401))
+  assert.ok(fake.refreshCalls <= 1, `refreshCalls=${fake.refreshCalls}`)
+})
+
+test('a refresh is allowed again once the cooldown has passed', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token], refreshTtl: 30 })
+  t.after(fake.close)
+  let clock = NOW
+  await sequential(fake, { token, cookie: `refresh_token=rt-0; token=${token}` }, 2, { clock: () => clock })
+  assert.equal(fake.refreshCalls, 1)
+  clock = NOW + 61_000
+  // the token issued above has expired by now, so a request refreshes again
+  const latest = fake.issued[0].access
+  const { transport } = makeTransport(fake, { token: latest, cookie: `refresh_token=${fake.currentRefresh}; token=${latest}`, credKey: 'seq' })
+  transport.now = () => clock
+  await run(transport)
+  assert.equal(fake.refreshCalls, 2)
+})
+
+test('a failed save is retried, then succeeds without being flagged', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token] })
+  t.after(fake.close)
+  let attempts = 0
+  const saved = []
+  const { transport } = makeTransport(fake, {
+    token,
+    persistFn: async (next) => { attempts++; if (attempts < 3) throw new Error('vault busy'); saved.push(next) },
+  })
+  await run(transport)
+  assert.equal(attempts, 3)
+  assert.equal(saved.length, 1)
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+})
+
+test('a save that keeps failing is flagged, retried on the next request, and never logged with values', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token] })
+  t.after(fake.close)
+  const logs = []
+  const first = makeTransport(fake, { token, logs, persistFn: async () => { throw new Error('vault down') } })
+  const out = await run(first.transport)
+  assert.equal(out.content, 'ok') // the in-memory pair keeps serving requests
+  assert.equal(qwenRefreshStatus('k').needsSave, true)
+  const rotated = fake.issued[0]
+  // next request: the vault still holds the rotated-out pair; the pending pair is saved first
+  const writes = []
+  const second = makeTransport(fake, { token, logs, persistFn: async (next) => { writes.push(next) } })
+  const out2 = await run(second.transport)
+  assert.equal(out2.content, 'ok')
+  assert.equal(fake.refreshCalls, 1)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].token, rotated.access)
+  assert.equal(writes[0].refresh_token, rotated.rotated)
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+  const text = logs.join('\n')
+  for (const v of [token, rotated.access, rotated.rotated, 'rt-0']) assert.ok(!text.includes(v))
+})
+
+test('no refresh token: the 401 message is exactly what it was without refresh support', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(600)
+  const fake = await fakeQwen()
+  t.after(fake.close)
+  const withRefresh = makeTransport(fake, { token, cookie: 'cna=abc' })
+  const legacy = new QwenWebTransport({ creds: { token, cookie: 'cna=abc', baseUrl: fake.baseUrl }, now: () => NOW })
+  const a = await run(withRefresh.transport).catch((e) => e)
+  const b = await run(legacy).catch((e) => e)
+  assert.equal(a.status, 401)
+  assert.equal(a.message, b.message)
+  assert.equal(a.type, b.type)
 })

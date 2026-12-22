@@ -16,7 +16,7 @@
 import crypto from 'node:crypto'
 import { providerHttpError, looksLikeHtml } from './errors.mjs'
 import { qwenResolveModel, qwenCatalog } from './models.mjs'
-import { decodeJwtExp, refreshQwenCredentials, reasonText, REFRESH_SKEW_MS } from './qwen-refresh.mjs'
+import { decodeJwtExp, refreshQwenCredentials, flushPendingQwenSave, isSilentRefreshReason, reasonText, REFRESH_SKEW_MS } from './qwen-refresh.mjs'
 
 const BASE_URL = 'https://chat.qwen.ai'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
@@ -82,13 +82,14 @@ export class QwenWebTransport {
    * @param {() => number} [opts.now]
    * @param {(msg: string) => void} [opts.log]
    */
-  constructor({ creds = {}, fetchFn = globalThis.fetch, now = () => Date.now(), log = () => {}, timeoutMs = 120000, credentialId = 'default', persistCredentials = null } = {}) {
+  constructor({ creds = {}, fetchFn = globalThis.fetch, now = () => Date.now(), log = () => {}, timeoutMs = 120000, credentialId = 'default', persistCredentials = null, persistRetryDelaysMs } = {}) {
     this.creds = normalizeCredential(creds)
     this.fetchFn = fetchFn
     this.now = now
     this.log = log
     this.timeoutMs = timeoutMs
     this.credentialId = credentialId
+    this.persistRetryDelaysMs = persistRetryDelaysMs
     // Without a persist hook a rotated refresh token would be lost, so refresh is off.
     this.persistCredentials = typeof persistCredentials === 'function' ? persistCredentials : null
     this.id = 'qwen-web'
@@ -308,6 +309,7 @@ export class QwenWebTransport {
     const out = await refreshQwenCredentials({
       id: this.credentialId, creds: this.creds, fetchFn: this.fetchFn,
       persist: this.persistCredentials, now: this.now, log: this.log,
+      ...(this.persistRetryDelaysMs ? { saveRetryDelaysMs: this.persistRetryDelaysMs } : {}),
     })
     if (out.ok) this.creds = out.creds
     return out
@@ -322,6 +324,7 @@ export class QwenWebTransport {
   }
 
   async forwardOnce(session, args = {}) {
+    if (this.persistCredentials) await flushPendingQwenSave({ id: this.credentialId, persist: this.persistCredentials, log: this.log })
     await this._refreshIfExpiring()
     try {
       return await this._forwardOnce(session, args)
@@ -329,6 +332,7 @@ export class QwenWebTransport {
       if (!error || error.status !== 401 || !this.persistCredentials) throw error
       const out = await this._refreshCredentials()
       if (!out.ok) {
+        if (isSilentRefreshReason(out.reason)) throw error
         throw providerHttpError(401, `${error.message} Automatic token refresh failed: ${reasonText(out.reason)}.`, 'authentication_error')
       }
       return this._forwardOnce(session, args)
