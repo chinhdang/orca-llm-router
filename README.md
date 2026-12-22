@@ -145,6 +145,7 @@ Orca LLM Router includes **native web-chat transports** for **DeepSeek Web** (`c
 - **1-Click Browser Authentication**: Opens Chrome to capture session tokens and anti-bot cookies directly into Orca's encrypted vault. Manual JSON paste is also supported.
 - **Full Conversation Management**: Supports multi-turn session chaining, automatic context-overflow resets, and empty-response retry logic.
 - **Standard API Output**: Your coding agents send standard requests and receive clean streaming responses just like a paid API.
+- **Automatic Qwen token refresh**: Qwen's access token lasts about 15 minutes. The router renews it from the stored `refresh_token` cookie shortly before it expires (or after a 401), saves the new pair to the encrypted vault, and backs off for 60 seconds after a failed refresh. Refreshing **rotates** the refresh token, so one refresh token must not be shared by a browser and the plugin: give the plugin its own login (a separate browser profile), or the browser session will be invalidated.
 
 ---
 

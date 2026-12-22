@@ -3014,7 +3014,7 @@ export function deriveAffinityKey(headers = {}, body = null) {
   return `prompt:${createHash('sha256').update(stableStringify(prompt)).digest('hex')}`
 }
 
-export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
+export function createSidecar({ getConfig, getSecret, setSecret = null, fetchImpl, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
   const baseFetch = fetchImpl ?? globalThis.fetch
   const proxyFetch = createProxyFetch({ getSecret, baseFetch })
   // Routes opt in to a VPN server by id. Every upstream call made while that
@@ -3879,7 +3879,11 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const webFetch = scopedFetch(target.vpn, config)
     const transport = provider.transport === 'deepseek-web'
       ? new DeepSeekWebTransport({ creds, fetchFn: webFetch, solvePOW, now, log: onLog ?? (() => {}) })
-      : new QwenWebTransport({ creds, fetchFn: webFetch, now, log: onLog ?? (() => {}) })
+      : new QwenWebTransport({
+        creds, fetchFn: webFetch, now, log: onLog ?? (() => {}),
+        credentialId: key.secretKey,
+        persistCredentials: setSecret ? (next) => setSecret(key.secretKey, next) : null,
+      })
     const webchat = createRecoveredWebChat(createWebChatProvider(transport, { now }), { log: onLog ?? (() => {}) })
 
     try {

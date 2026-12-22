@@ -16,6 +16,7 @@
 import crypto from 'node:crypto'
 import { providerHttpError, looksLikeHtml } from './errors.mjs'
 import { qwenResolveModel, qwenCatalog } from './models.mjs'
+import { decodeJwtExp, refreshQwenCredentials, reasonText, REFRESH_SKEW_MS } from './qwen-refresh.mjs'
 
 const BASE_URL = 'https://chat.qwen.ai'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
@@ -40,6 +41,7 @@ export function normalizeCredential(raw) {
   return {
     token,
     cookie: String(cookie || '').trim(),
+    refresh_token: String(input.refresh_token || input.refreshToken || '').trim(),
     bx_umidtoken: String(input.bx_umidtoken || input['bx-umidtoken'] || ''),
     bx_ua: String(input.bx_ua || input['bx-ua'] || ''),
     bx_v: String(input.bx_v || input['bx-v'] || BX_VERSION),
@@ -80,12 +82,15 @@ export class QwenWebTransport {
    * @param {() => number} [opts.now]
    * @param {(msg: string) => void} [opts.log]
    */
-  constructor({ creds = {}, fetchFn = globalThis.fetch, now = () => Date.now(), log = () => {}, timeoutMs = 120000 } = {}) {
+  constructor({ creds = {}, fetchFn = globalThis.fetch, now = () => Date.now(), log = () => {}, timeoutMs = 120000, credentialId = 'default', persistCredentials = null } = {}) {
     this.creds = normalizeCredential(creds)
     this.fetchFn = fetchFn
     this.now = now
     this.log = log
     this.timeoutMs = timeoutMs
+    this.credentialId = credentialId
+    // Without a persist hook a rotated refresh token would be lost, so refresh is off.
+    this.persistCredentials = typeof persistCredentials === 'function' ? persistCredentials : null
     this.id = 'qwen-web'
     this.displayName = 'Qwen Web'
   }
@@ -299,7 +304,38 @@ export class QwenWebTransport {
     }
   }
 
-  async forwardOnce(session, { model, prompt, freshPrompt } = {}) {
+  async _refreshCredentials() {
+    const out = await refreshQwenCredentials({
+      id: this.credentialId, creds: this.creds, fetchFn: this.fetchFn,
+      persist: this.persistCredentials, now: this.now, log: this.log,
+    })
+    if (out.ok) this.creds = out.creds
+    return out
+  }
+
+  /** Refresh ahead of expiry; a failure here is not fatal, the stored token may still work. */
+  async _refreshIfExpiring() {
+    if (!this.persistCredentials) return
+    const exp = decodeJwtExp(this.creds.token)
+    if (exp == null || exp * 1000 - this.now() >= REFRESH_SKEW_MS) return
+    await this._refreshCredentials()
+  }
+
+  async forwardOnce(session, args = {}) {
+    await this._refreshIfExpiring()
+    try {
+      return await this._forwardOnce(session, args)
+    } catch (error) {
+      if (!error || error.status !== 401 || !this.persistCredentials) throw error
+      const out = await this._refreshCredentials()
+      if (!out.ok) {
+        throw providerHttpError(401, `${error.message} Automatic token refresh failed: ${reasonText(out.reason)}.`, 'authentication_error')
+      }
+      return this._forwardOnce(session, args)
+    }
+  }
+
+  async _forwardOnce(session, { model, prompt, freshPrompt } = {}) {
     const { id: upstreamModel, thinking } = this.resolveModel(model)
     const tag = `[qwen-web/${session?.id || 'new'}]`
     const hadRemoteSession = Boolean(session.id)

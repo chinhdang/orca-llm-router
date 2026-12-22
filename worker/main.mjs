@@ -1284,6 +1284,11 @@ export default async function activate(orca) {
   sidecar = createSidecar({
     getConfig: effectiveConfig,
     getSecret: (secretKey) => secretsCache.get(secretKey) ?? null,
+    // Web-chat transports persist rotated credentials (Qwen refresh tokens) here.
+    setSecret: async (secretKey, value) => {
+      await orca.secrets.set(secretKey, JSON.stringify(value))
+      secretsCache.set(secretKey, value)
+    },
     initialState: storedRuntime.ok ? storedRuntime.value : null,
     persistState: (snapshot) => persistRuntime(orca, snapshot),
     onLog: (entry) => {
