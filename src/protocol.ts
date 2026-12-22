@@ -311,6 +311,8 @@ export interface ProviderKeyUsage {
   secretKey: string
   enabled: boolean
   cooldownUntil?: number
+  /** A refreshed web-chat login could not be written to the vault yet; it is retried on the next request. */
+  credentialsNeedSaving?: boolean
   state: 'ready' | 'cooling' | 'limited' | 'disabled'
   requests: { minute: number; hour: number; day: number }
   tokens: { minute: number; hour: number; day: number }
