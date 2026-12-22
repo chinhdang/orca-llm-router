@@ -506,3 +506,33 @@ test('refresh 1 save fails, refresh 2 save succeeds: the next request writes not
   await run(third.transport)
   assert.equal(writes.length, 0)
 })
+
+test('a refresh in flight when a new login is pasted never writes its result over the new login', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token] })
+  t.after(fake.close)
+  let release
+  const gate = new Promise((r) => { release = r })
+  let held = false
+  const heldFetch = async (url, init) => {
+    if (String(url).includes('/auths/refresh')) { held = true; await gate }
+    return fetch(url, init)
+  }
+  const vault = { value: { token: 'NEW1', cookie: 'refresh_token=rt-new' }, writes: 0 }
+  const first = new QwenWebTransport({
+    creds: { token, cookie: `cna=abc; refresh_token=rt-0; token=${token}`, baseUrl: fake.baseUrl, spa_version: '1' },
+    fetchFn: heldFetch, now: () => NOW, credentialId: 'k', persistRetryDelaysMs: [1, 1],
+    persistCredentials: async (c) => { vault.writes++; vault.value = c },
+  })
+  const pending = run(first).catch((e) => e)
+  while (!held) await new Promise((r) => setTimeout(r, 2))
+  // the person pastes a new login while the refresh is still in flight
+  resetQwenRefreshState('k')
+  release()
+  const out = await pending
+  assert.equal(vault.writes, 0, 'the old rotated pair was written over the new login')
+  assert.equal(vault.value.token, 'NEW1')
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+  assert.ok(out && (out.content === 'ok' || out instanceof Error))
+})

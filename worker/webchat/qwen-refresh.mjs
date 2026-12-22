@@ -33,7 +33,7 @@ const REASON_TEXT = {
 
 // Reasons that leave the original error message untouched: nothing was
 // attempted, so there is nothing new to report.
-const SILENT_REASONS = new Set(['no_refresh_token', 'recently_refreshed'])
+const SILENT_REASONS = new Set(['no_refresh_token', 'recently_refreshed', 'credentials_changed'])
 export const isSilentRefreshReason = (reason) => SILENT_REASONS.has(reason)
 
 // credential id -> { inflight, failedAt, okAt, latest, pendingSave, saving, known }
@@ -63,8 +63,9 @@ export function qwenRefreshStatus(id) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function saveWithRetry(persist, next, delays) {
+async function saveWithRetry(persist, next, delays, stillCurrent = () => true) {
   for (let attempt = 0; ; attempt++) {
+    if (!stillCurrent()) return true // a different login was stored meanwhile; nothing to save
     try { await persist(next); return true } catch {
       if (attempt >= delays.length) return false
       await sleep(delays[attempt])
@@ -202,6 +203,9 @@ export async function refreshQwenCredentials({ id, creds, fetchFn, persist, now,
 
   state.inflight = (async () => {
     const out = await callRefresh({ creds, fetchFn, now })
+    // A login pasted or captured while this call was in flight resets the map
+    // entry; its result belongs to the previous login and must not be saved.
+    if (states.get(id) !== state) return { ok: false, reason: 'credentials_changed' }
     if (!out.ok) {
       state.failedAt = now()
       log(`[qwen-web] token refresh failed: ${out.reason}`)
@@ -216,7 +220,8 @@ export async function refreshQwenCredentials({ id, creds, fetchFn, persist, now,
     state.known.add(out.refresh)
     // The refresh token already rotated upstream, so a pair that cannot be saved
     // is kept in memory, flagged, and saved again on the next request.
-    if (await saveWithRetry(persist, next, saveRetryDelaysMs)) {
+    const saved = await saveWithRetry(persist, next, saveRetryDelaysMs, () => states.get(id) === state)
+    if (saved) {
       state.pendingSave = null
     } else {
       state.pendingSave = { pair: next }
