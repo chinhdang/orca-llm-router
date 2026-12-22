@@ -16,7 +16,7 @@
 import crypto from 'node:crypto'
 import { providerHttpError, looksLikeHtml } from './errors.mjs'
 import { qwenResolveModel, qwenCatalog } from './models.mjs'
-import { decodeJwtExp, refreshQwenCredentials, flushPendingQwenSave, isSilentRefreshReason, reasonText, REFRESH_SKEW_MS } from './qwen-refresh.mjs'
+import { decodeJwtExp, refreshQwenCredentials, flushPendingQwenSave, reconcileQwenRefreshState, isSilentRefreshReason, reasonText, REFRESH_SKEW_MS } from './qwen-refresh.mjs'
 
 const BASE_URL = 'https://chat.qwen.ai'
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'
@@ -324,6 +324,7 @@ export class QwenWebTransport {
   }
 
   async forwardOnce(session, args = {}) {
+    if (this.persistCredentials) reconcileQwenRefreshState({ id: this.credentialId, creds: this.creds })
     if (this.persistCredentials) await flushPendingQwenSave({ id: this.credentialId, persist: this.persistCredentials, log: this.log })
     await this._refreshIfExpiring()
     try {

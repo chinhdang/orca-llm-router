@@ -36,9 +36,24 @@ const REASON_TEXT = {
 const SILENT_REASONS = new Set(['no_refresh_token', 'recently_refreshed'])
 export const isSilentRefreshReason = (reason) => SILENT_REASONS.has(reason)
 
-// credential id -> { inflight, failedAt, okAt, latest, pendingSave, saving }
+// credential id -> { inflight, failedAt, okAt, latest, pendingSave, saving, known }
+// `known` holds the refresh tokens that belong to this credential's login; a
+// stored credential carrying none of them is a different (re-pasted) login.
 const states = new Map()
 export function _resetQwenRefreshState() { states.clear() }
+
+/** Forget everything learned about a credential (called when a login is pasted or captured). */
+export function resetQwenRefreshState(id) { states.delete(id) }
+
+/**
+ * Drop refresh state that belongs to a previous login. Call with the
+ * credentials as currently stored, before using them.
+ */
+export function reconcileQwenRefreshState({ id, creds }) {
+  const state = states.get(id)
+  if (!state || !state.known.size) return
+  if (!state.known.has(refreshTokenOf(creds))) states.delete(id)
+}
 
 /** Safe-to-show status: whether the latest refreshed pair still has to be written to the vault. */
 export function qwenRefreshStatus(id) {
@@ -62,11 +77,11 @@ export async function flushPendingQwenSave({ id, persist, log = () => {} }) {
   const state = states.get(id)
   if (!state || !state.pendingSave || typeof persist !== 'function') return
   if (!state.saving) {
-    const pending = state.pendingSave
+    const pending = state.pendingSave.pair
     state.saving = (async () => {
       try {
         await persist(pending)
-        if (state.pendingSave === pending) state.pendingSave = null
+        if (state.pendingSave && state.pendingSave.pair === pending) state.pendingSave = null
         log('[qwen-web] refreshed credentials saved to the secret store')
       } catch {
         log('[qwen-web] refreshed credentials still could not be saved to the secret store')
@@ -78,7 +93,7 @@ export async function flushPendingQwenSave({ id, persist, log = () => {} }) {
 
 function stateFor(id) {
   let s = states.get(id)
-  if (!s) { s = { inflight: null, failedAt: 0, okAt: 0, latest: null, pendingSave: null, saving: null }; states.set(id, s) }
+  if (!s) { s = { inflight: null, failedAt: 0, okAt: 0, latest: null, pendingSave: null, saving: null, known: new Set() }; states.set(id, s) }
   return s
 }
 
@@ -181,7 +196,9 @@ export async function refreshQwenCredentials({ id, creds, fetchFn, persist, now,
   if (state.inflight) return state.inflight
   if (state.okAt && now() - state.okAt < REFRESH_COOLDOWN_MS) return { ok: false, reason: 'recently_refreshed' }
   if (state.failedAt && now() - state.failedAt < REFRESH_BACKOFF_MS) return { ok: false, reason: 'refresh_backoff' }
-  if (!refreshTokenOf(creds)) return { ok: false, reason: 'no_refresh_token' }
+  const usedRefresh = refreshTokenOf(creds)
+  if (!usedRefresh) return { ok: false, reason: 'no_refresh_token' }
+  state.known.add(usedRefresh)
 
   state.inflight = (async () => {
     const out = await callRefresh({ creds, fetchFn, now })
@@ -196,12 +213,13 @@ export async function refreshQwenCredentials({ id, creds, fetchFn, persist, now,
     cookie = replaceCookieValue(cookie, 'token', out.access)
     const next = { ...creds, token: out.access, refresh_token: out.refresh, cookie }
     state.latest = next
+    state.known.add(out.refresh)
     // The refresh token already rotated upstream, so a pair that cannot be saved
     // is kept in memory, flagged, and saved again on the next request.
     if (await saveWithRetry(persist, next, saveRetryDelaysMs)) {
       state.pendingSave = null
     } else {
-      state.pendingSave = next
+      state.pendingSave = { pair: next }
       log('[qwen-web] refreshed credentials could not be saved to the secret store; will retry on the next request')
     }
     const exp = decodeJwtExp(out.access)

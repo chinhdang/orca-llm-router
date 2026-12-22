@@ -70,6 +70,7 @@ import {
 } from './webchat/auth.mjs'
 import { DeepSeekWebTransport, normalizeCredential as normalizeDeepSeekCred } from './webchat/deepseek.mjs'
 import { QwenWebTransport, normalizeCredential as normalizeQwenCred } from './webchat/qwen.mjs'
+import { resetQwenRefreshState } from './webchat/qwen-refresh.mjs'
 import { ORCA_AGENTS } from './orca-agents.mjs'
 import { restoreAgentConfigs, writeAgentConfigs, piLaunchInfo, KILO_CONFIG_FILE } from './agent-config.mjs'
 
@@ -1528,6 +1529,7 @@ export default async function activate(orca) {
       throw new Error(`Credentials were captured but could not be verified: ${probe.message}`)
     }
     await orca.secrets.set(sk, JSON.stringify(auth))
+    resetQwenRefreshState(sk)
     secretsCache.set(sk, auth)
     await ensureWebChatProvider(transport, sk)
     if (target) await ensureWebChatKey(name, sk)
@@ -1561,6 +1563,7 @@ export default async function activate(orca) {
     if (!probe.ok) throw new Error(`credentials could not be verified: ${probe.message}`)
     const sk = secretKey || webchatSecretKey(target)
     await orca.secrets.set(sk, JSON.stringify(creds))
+    resetQwenRefreshState(sk)
     secretsCache.set(sk, creds)
     await ensureWebChatProvider(transport, sk)
     if (target) await ensureWebChatKey(name, sk)

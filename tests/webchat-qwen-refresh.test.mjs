@@ -5,7 +5,7 @@ import http from 'node:http'
 import test from 'node:test'
 
 import { QwenWebTransport, normalizeCredential } from '../worker/webchat/qwen.mjs'
-import { decodeJwtExp, replaceCookieValue, qwenRefreshStatus, _resetQwenRefreshState } from '../worker/webchat/qwen-refresh.mjs'
+import { decodeJwtExp, replaceCookieValue, qwenRefreshStatus, resetQwenRefreshState, _resetQwenRefreshState } from '../worker/webchat/qwen-refresh.mjs'
 
 const NOW = 1_800_000_000_000
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
@@ -411,4 +411,98 @@ test('no refresh token: the 401 message is exactly what it was without refresh s
   assert.equal(a.status, 401)
   assert.equal(a.message, b.message)
   assert.equal(a.type, b.type)
+})
+
+// A newly pasted login is a different refresh-token line than the one the
+// in-memory state was derived from.
+function pasteNewLogin(fake, refresh = 'rt-new') {
+  const token = accessIn(600)
+  fake.currentRefresh = refresh
+  fake.validAccess.add(token)
+  return { token, cookie: `cna=abc; refresh_token=${refresh}; token=${token}` }
+}
+
+test('a pending save is dropped when a new login is pasted: the old pair is never written back', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token] })
+  t.after(fake.close)
+  await run(makeTransport(fake, { token, persistFn: async () => { throw new Error('vault down') } }).transport)
+  assert.equal(qwenRefreshStatus('k').needsSave, true)
+  const login = pasteNewLogin(fake)
+  const writes = []
+  const next = makeTransport(fake, { ...login, persistFn: async (c) => { writes.push(c) } })
+  const out = await run(next.transport)
+  assert.equal(out.content, 'ok')
+  assert.equal(writes.length, 0)
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+  assert.equal(next.transport.creds.token, login.token)
+})
+
+test('after a re-paste neither the cooldown nor the failure backoff blocks the first request', async (t) => {
+  _resetQwenRefreshState()
+  const fake = await fakeQwen({ validAccess: [] })
+  t.after(fake.close)
+  // cooldown: a refresh just succeeded
+  const t1 = accessIn(30)
+  fake.validAccess.add(t1)
+  await run(makeTransport(fake, { token: t1 }).transport)
+  assert.equal(fake.refreshCalls, 1)
+  pasteNewLogin(fake, 'rt-b')
+  let expiring = accessIn(30); fake.validAccess.add(expiring)
+  await run(makeTransport(fake, { token: expiring, cookie: `refresh_token=rt-b; token=${expiring}` }).transport)
+  assert.equal(fake.refreshCalls, 2, 'cooldown blocked the re-pasted login')
+  // backoff: a refresh just failed
+  _resetQwenRefreshState()
+  fake.outcome = 'success-false'
+  const t2 = accessIn(30); fake.validAccess.add(t2)
+  const c0 = fake.refreshCalls
+  await run(makeTransport(fake, { token: t2, cookie: `refresh_token=rt-old; token=${t2}` }).transport)
+  assert.equal(fake.refreshCalls, c0 + 1, 'the failing refresh must have been attempted')
+  fake.outcome = 'ok'
+  const before = fake.refreshCalls
+  pasteNewLogin(fake, 'rt-c')
+  expiring = accessIn(30); fake.validAccess.add(expiring)
+  await run(makeTransport(fake, { token: expiring, cookie: `refresh_token=rt-c; token=${expiring}` }).transport)
+  assert.equal(fake.refreshCalls, before + 1, 'backoff blocked the re-pasted login')
+})
+
+test('resetQwenRefreshState clears a credential so paste and capture start clean', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token] })
+  t.after(fake.close)
+  await run(makeTransport(fake, { token, persistFn: async () => { throw new Error('down') } }).transport)
+  assert.equal(qwenRefreshStatus('k').needsSave, true)
+  resetQwenRefreshState('k')
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+})
+
+test('refresh 1 save fails, refresh 2 save succeeds: the next request writes nothing', async (t) => {
+  _resetQwenRefreshState()
+  const token = accessIn(30)
+  const fake = await fakeQwen({ validAccess: [token], refreshTtl: 30 })
+  t.after(fake.close)
+  await run(makeTransport(fake, { token, persistFn: async () => { throw new Error('vault down') } }).transport)
+  assert.equal(qwenRefreshStatus('k').needsSave, true)
+  const p1 = fake.issued[0]
+  // refresh 2 starts from the in-memory pair, 61 s later, and saves fine
+  // The vault is still down for the pending-pair retry at request start and back up for the refresh save.
+  let calls = 0
+  const holder = { value: null }
+  const second = makeTransport(fake, {
+    token: p1.access, cookie: `refresh_token=${p1.rotated}; token=${p1.access}`,
+    persistFn: async (c) => { if (++calls === 1) throw new Error('still down'); holder.value = c },
+  })
+  second.transport.now = () => NOW + 61_000
+  await run(second.transport)
+  assert.equal(fake.refreshCalls, 2)
+  assert.equal(holder.value.refresh_token, 'rt-2')
+  assert.equal(qwenRefreshStatus('k').needsSave, false)
+  // next request reads what the vault now holds and must not write anything
+  const writes = []
+  const third = makeTransport(fake, { token: holder.value.token, cookie: holder.value.cookie, persistFn: async (c) => { writes.push(c) } })
+  third.transport.now = () => NOW + 62_000
+  await run(third.transport)
+  assert.equal(writes.length, 0)
 })
